@@ -20,6 +20,23 @@ inputs:
     required: false
     default: "3.15"
 
+outputs:
+  summary-file:
+    description: "Path of the Markdown summary, which is also posted to the job summary"
+    value: ${{ steps.diff.outputs.summary-file }}
+  compared:
+    description: "Number of PDF pairs compared"
+    value: ${{ steps.diff.outputs.compared }}
+  different:
+    description: "Number of PDF pairs with visual differences"
+    value: ${{ steps.diff.outputs.different }}
+  errors:
+    description: "Number of PDF pairs that could not be compared"
+    value: ${{ steps.diff.outputs.errors }}
+  missing:
+    description: "Number of PDFs missing a counterpart in the other directory"
+    value: ${{ steps.diff.outputs.missing }}
+
 runs:
   using: "composite"
   steps:
@@ -46,6 +63,7 @@ runs:
           -r "${GITHUB_ACTION_PATH}/requirements.txt"
 
     - name: Create visual diff
+      id: diff
       shell: bash
       env:
         OUTPUT_DIRECTORY: ${{ inputs.output-directory }}
@@ -75,9 +93,20 @@ runs:
         fi
         mkdir -p -- "${out_root}"
 
+        # Escape Markdown/HTML control characters, so file names cannot break the
+        # summary table or inject markup.
+        md() { printf '%s' "$1" | tr '\n\r' '  ' | sed -e 's/[][\\`*_<>|~@&#]/\\&/g'; }
+
+        log="$(mktemp)"
+        trap 'rm -f -- "${log}"' EXIT
+
         status=0
         compared=0
+        different=0
+        errors=0
         missing=0
+        failed_rows=()   # Markdown table rows of everything that needs attention
+        passed=()        # Documents without differences
         while IFS= read -r -d '' i; do
           rel="${i#"${a}"/}"
           other="${b}/${rel}"
@@ -86,11 +115,13 @@ runs:
           if [[ ! -f "${i}" ]]; then
             echo "::error::Missing file in directory-a: '${i}'"
             missing=$((missing + 1)); status=1
+            failed_rows+=("| $(md "${rel}") | ❌ Missing | Missing from directory-a |")
             continue
           fi
           if [[ ! -f "${other}" ]]; then
             echo "::error::'${rel}' exists in directory-a but is missing from directory-b (expected '${other}')"
             missing=$((missing + 1)); status=1
+            failed_rows+=("| $(md "${rel}") | ❌ Missing | Missing from directory-b |")
             continue
           fi
 
@@ -98,12 +129,31 @@ runs:
           mkdir -p -- "${out}"
           compared=$((compared + 1))
           # Keep going after a difference so every PDF is compared, and fail at the end.
-          if ! diffpdf --dpi "${DPI}" --skip-compare-text --output-dir "${out}" \
-                 "${i}" "${other}"; then
-            echo "::warning::Visual differences or a comparison error for: ${rel}"
-            status=1
+          # diffpdf exits with 0 (identical), 1 (different) or 2 (error).
+          set +e
+          diffpdf --dpi "${DPI}" --skip-compare-text --output-dir "${out}" \
+            "${i}" "${other}" 2>&1 | tee "${log}"
+          rc="${PIPESTATUS[0]}"
+          set -e
+
+          if [[ "${rc}" -eq 0 ]]; then
+            passed+=("${rel}")
+            continue
           fi
-        done < <(find "${a}" -type f -name '*.pdf' -print0)
+          status=1
+          # The reason is the message of the first ERROR/CRITICAL log line.
+          reason="$(grep -E -m1 ' (ERROR|CRITICAL) ' "${log}" | sed -E 's/^.*\): //' || true)"
+          reason="$(printf '%s' "${reason:-See the job log}" | cut -c1-300)"
+          if [[ "${rc}" -eq 1 ]]; then
+            echo "::warning::Visual differences for: ${rel}"
+            different=$((different + 1))
+            failed_rows+=("| $(md "${rel}") | ❌ Different | $(md "${reason}") |")
+          else
+            echo "::error::Comparison error for: ${rel}"
+            errors=$((errors + 1))
+            failed_rows+=("| $(md "${rel}") | 💥 Error | $(md "${reason}") |")
+          fi
+        done < <(find "${a}" -type f -name '*.pdf' -print0 | sort -z)
 
         # Report PDFs that only exist in directory-b (the loop above only walks directory-a).
         # Print a warning if files are missing in directory-a.
@@ -112,8 +162,54 @@ runs:
           if [[ ! -f "${a}/${rel}" ]]; then
             echo "::warning::'${rel}' exists in directory-b but is missing from directory-a (expected '${a}/${rel}')"
             missing=$((missing + 1));
+            failed_rows+=("| $(md "${rel}") | ⚠️ Unexpected | Only in directory-b |")
           fi
-        done < <(find "${b}" -type f -name '*.pdf' -print0)
+        done < <(find "${b}" -type f -name '*.pdf' -print0 | sort -z)
 
         echo "Compared ${compared} PDF pair(s); ${missing} file(s) missing a counterpart."
+
+        # Write the summary. It is posted to the job summary and kept next to the
+        # diff images, so it can be uploaded or posted elsewhere by the caller.
+        summary="${out_root}/summary.md"
+        {
+          if [[ "${status}" -eq 0 ]]; then
+            echo "### ✅ Visual PDF diff passed"
+          else
+            echo "### ❌ Visual PDF diff failed"
+          fi
+          echo
+          echo "Compared ${compared} PDF pair(s): ${#passed[@]} identical, ${different} different, ${errors} failed to compare; ${missing} file(s) missing a counterpart."
+          if [[ "${#failed_rows[@]}" -gt 0 ]]; then
+            echo
+            echo "| Document | Result | Details |"
+            echo "| --- | --- | --- |"
+            printf '%s\n' "${failed_rows[@]}"
+          fi
+          if [[ "${different}" -gt 0 ]]; then
+            echo
+            echo "The diff images are stored in the output directory, one folder per document."
+          fi
+          if [[ "${#passed[@]}" -gt 0 ]]; then
+            echo
+            echo "<details><summary>${#passed[@]} identical document(s)</summary>"
+            echo
+            for rel in "${passed[@]}"; do
+              echo "- $(md "${rel}")"
+            done
+            echo
+            echo "</details>"
+          fi
+        } > "${summary}"
+        if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+          cat -- "${summary}" >> "${GITHUB_STEP_SUMMARY}"
+        fi
+
+        {
+          echo "summary-file=${summary}"
+          echo "compared=${compared}"
+          echo "different=${different}"
+          echo "errors=${errors}"
+          echo "missing=${missing}"
+        } >> "${GITHUB_OUTPUT}"
+
         exit "${status}"
